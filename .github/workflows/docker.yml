@@ -1,46 +1,36 @@
-name: DockerImage
+name: Docker
 
 on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   release:
     name: Release Polaris Sidecar Docker Image
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        goos: [linux]
-        goarch: [amd64]
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v2
-        
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Set up Go
-        uses: actions/setup-go@v2
+        uses: actions/setup-go@v5
         with:
           go-version: "1.26.11"
-
-      - name: Get version
-        id: get_version
-        run: echo ::set-output name=VERSION::${GITHUB_REF/refs\/tags\//}
+          cache: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v1
+        uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v1
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.POLARIS_DOCKER_NAME }}
           password: ${{ secrets.POLARIS_DOCKER_PASSWORD }}
 
-      - name: Build
-        id: build
+      - name: Build and push image
         env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          DOCKER_REPOSITORY: polarismesh/polaris-sidecar
-          DOCKER_TAG: ${{ steps.get_version.outputs.VERSION }}
-        run: |
-          ls -lstrh
-          bash build_docker.sh ${DOCKER_TAG}
+          DOCKER_TAG: ${{ github.ref_name }}
+        run: bash build_docker.sh "${DOCKER_TAG}"
