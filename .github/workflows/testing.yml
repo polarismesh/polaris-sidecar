@@ -2,31 +2,38 @@ name: Testing
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
-# Always force the use of Go modules
 env:
   GO111MODULE: on
 
 jobs:
-
   build:
     runs-on: ubuntu-latest
     steps:
-      # Setup the environment.
-      - name: Setup Go
-        uses: actions/setup-go@v2
-        with:
-          go-version: "1.26.8"
-      # Checkout latest code
-      - name: Checkout repo
-        uses: actions/checkout@v2
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      # Compile
-      - name: Build server
-        run: bash build.sh
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.11"
+          cache: true
+
+      - name: Build
+        run: make build
+
+      - name: Test
+        run: go test -timeout 80m ./... -v -covermode=count -coverprofile=coverage_1.cover
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage_1.cover
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false

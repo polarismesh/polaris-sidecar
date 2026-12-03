@@ -1,0 +1,21 @@
+# Baseline lint configuration adapted from polaris-controller.
+# Legacy naming and documentation checks are excluded until the existing code is cleaned up.
+version: "2"
+
+run:
+  timeout: 10m
+  tests: true
+
+linters:
+  default: standard
+  settings:
+    staticcheck:
+      checks:
+        - all
+        - -S1023
+        - -ST*
+        - -QF*
+
+formatters:
+  enable:
+    - gofmt

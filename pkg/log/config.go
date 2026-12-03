@@ -27,9 +27,9 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-multierror"
-	"github.com/natefinch/lumberjack"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 // none is used to disable logging output as well as to disable stack tracing.

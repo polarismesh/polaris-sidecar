@@ -1,0 +1,35 @@
+name: golangci-lint
+
+on:
+  push:
+    branches:
+      - main
+      - "release*"
+  pull_request:
+    branches:
+      - main
+      - "release*"
+      - "feature/**"
+
+permissions:
+  contents: read
+
+jobs:
+  golangci:
+    name: golangci-lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.11"
+          cache: true
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v9.3.0
+        with:
+          version: v2.13.2
+          args: --timeout=30m
