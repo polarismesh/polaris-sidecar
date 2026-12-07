@@ -11,7 +11,6 @@ import (
 
 const (
 	etcResolvConfPath = "/etc/resolv.conf"
-	localIp           = "127.0.0.1"
 )
 
 // Config 递归代理配置
@@ -75,8 +74,9 @@ func getBigger(a, b int) int {
 }
 
 func needSkip(bindLocalhost bool, nameServer string) bool {
-	if nameServer == localIp && bindLocalhost {
-		return true
+	if !bindLocalhost {
+		return false
 	}
-	return false
+	ip := net.ParseIP(nameServer)
+	return ip != nil && ip.IsLoopback()
 }

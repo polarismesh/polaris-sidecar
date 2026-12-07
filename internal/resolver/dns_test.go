@@ -109,6 +109,57 @@ func Test_dnsHandler_proxyKeepsClientQuestion(t *testing.T) {
 	}
 }
 
+func Test_dnsHandler_nonEDNSExtendedRcodeReturnsServFail(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("fail to listen upstream: %v", err)
+	}
+	upstream := &dns.Server{
+		PacketConn: pc,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			resp.Rcode = dns.RcodeBadCookie
+			cookie := new(dns.EDNS0_COOKIE)
+			cookie.Code = dns.EDNS0COOKIE
+			cookie.Cookie = "0102030405060708"
+			edns := new(dns.OPT)
+			edns.Hdr.Name = "."
+			edns.Hdr.Rrtype = dns.TypeOPT
+			edns.Option = append(edns.Option, cookie)
+			resp.Extra = append(resp.Extra, edns)
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go func() {
+		_ = upstream.ActivateAndServe()
+	}()
+	t.Cleanup(func() {
+		_ = upstream.Shutdown()
+	})
+
+	handler := buildDnsHandler("udp", nil, recursor.BuildProxy(&recursor.Config{
+		Timeout:  1,
+		Attempts: 1,
+		Upstream: []string{pc.LocalAddr().String()},
+	}))
+	req := new(dns.Msg)
+	req.SetQuestion("baidu.com.", dns.TypeA)
+	writer := &captureResponseWriter{addr: &net.UDPAddr{IP: net.ParseIP("10.0.0.2"), Port: 12345}}
+
+	handler.ServeDNS(writer, req)
+
+	if writer.msg == nil {
+		t.Fatal("expect a response, got nil")
+	}
+	if writer.msg.Rcode != dns.RcodeServerFailure {
+		t.Errorf("rcode = %s, want SERVFAIL", dns.RcodeToString[writer.msg.Rcode])
+	}
+	if len(writer.msg.Extra) != 0 {
+		t.Errorf("extra records = %d, want no OPT for a non-EDNS client", len(writer.msg.Extra))
+	}
+}
+
 func Test_dnsHandler_preprocess(t *testing.T) {
 	type fields struct {
 		searchNames []string

@@ -82,10 +82,15 @@ func (p *Proxy) HandleDNS(protocol string, w dns.ResponseWriter, r *dns.Msg) *dn
 	// 客户端的 resolver 已经按自己的 ndots 和 search 展开过域名，这里必须原样转发 Question。
 	// 再次拼接搜索域会把 baidu.com. 这类绝对域名改写成集群内不存在的域名。
 	req := r.Copy()
+	if edns := req.IsEdns0(); edns != nil {
+		// 上游读取缓冲与下游回包上限分开，避免大应答在 Exchange 读取阶段就被客户端的
+		// EDNS 大小截断，无法进入回包层生成 TC。
+		edns.SetUDPSize(dns.MaxMsgSize)
+	}
 	client := &dns.Client{
 		Net:     network,
 		Timeout: time.Duration(p.config.Timeout) * time.Second,
-		// 读缓冲取报文上限，超长应答交给回包逻辑按客户端声明的大小截断并置 TC
+		// 无 EDNS 请求也使用最大 UDP 读缓冲，超长应答交给回包层按客户端大小截断并置 TC
 		UDPSize: dns.MaxMsgSize,
 	}
 	// 至少把每个上游都尝试一次，保证首个上游不可用时备用上游能接上
@@ -107,15 +112,21 @@ func (p *Proxy) HandleDNS(protocol string, w dns.ResponseWriter, r *dns.Msg) *dn
 			log.Warnf("[recursor] ignore upstream response mismatch with request, info:%s", resInfo)
 			continue
 		}
-		if resp.Truncated {
-			// 保留 TC，客户端会按需用 TCP 重试
-			log.Infof("[recursor] return truncated response, info:%s", resInfo)
-			return resp
-		}
 		if isRetryableRcode(resp.Rcode) {
 			// SERVFAIL、REFUSED 等只说明这台服务器无法应答，继续尝试下一个上游
 			log.Warnf("[recursor] need retry for dns rcode not pass, info:%s", resInfo)
 			continue
+		}
+		if r.IsEdns0() == nil && resp.Rcode > 0xF {
+			// 扩展 RCODE 只能编码在 OPT 中，非 EDNS 客户端无法接收这种应答。
+			// 把当前上游视为不可用，继续尝试备用上游，全部失败后由上层返回 SERVFAIL。
+			log.Warnf("[recursor] drop extended rcode for non-edns client, info:%s", resInfo)
+			continue
+		}
+		if resp.Truncated {
+			// 保留 TC，客户端会按需用 TCP 重试
+			log.Infof("[recursor] return truncated response, info:%s", resInfo)
+			return resp
 		}
 		// NOERROR、NXDOMAIN 以及 BADCOOKIE 等扩展返回码都是上游给出的最终结论，原样返回
 		log.Infof("[recursor] return upstream response, info:%s", resInfo)

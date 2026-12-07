@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/polarismesh/polaris-sidecar/internal/resolver/common"
 )
 
 type captureResponseWriter struct {
@@ -50,6 +52,23 @@ func answerHandler(address string) dns.HandlerFunc {
 			Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
 			A:   net.ParseIP(address),
 		})
+		_ = w.WriteMsg(resp)
+	}
+}
+
+func badCookieHandler() dns.HandlerFunc {
+	return func(w dns.ResponseWriter, r *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		resp.Rcode = dns.RcodeBadCookie
+		cookie := new(dns.EDNS0_COOKIE)
+		cookie.Code = dns.EDNS0COOKIE
+		cookie.Cookie = "0102030405060708"
+		edns := new(dns.OPT)
+		edns.Hdr.Name = "."
+		edns.Hdr.Rrtype = dns.TypeOPT
+		edns.Option = append(edns.Option, cookie)
+		resp.Extra = append(resp.Extra, edns)
 		_ = w.WriteMsg(resp)
 	}
 }
@@ -203,29 +222,107 @@ func TestHandleDNSKeepsTruncatedResponse(t *testing.T) {
 	}
 }
 
-func TestHandleDNSReturnsBadCookie(t *testing.T) {
-	upstream := startUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+func TestHandleDNSRetriesTruncatedServFail(t *testing.T) {
+	failing := startUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		resp := new(dns.Msg)
-		resp.SetReply(r)
-		resp.Rcode = dns.RcodeBadCookie
-		cookie := new(dns.EDNS0_COOKIE)
-		cookie.Code = dns.EDNS0COOKIE
-		cookie.Cookie = "0102030405060708"
-		edns := new(dns.OPT)
-		edns.Hdr.Name = "."
-		edns.Hdr.Rrtype = dns.TypeOPT
-		edns.Option = append(edns.Option, cookie)
-		resp.Extra = append(resp.Extra, edns)
+		resp.SetRcode(r, dns.RcodeServerFailure)
+		resp.Truncated = true
 		_ = w.WriteMsg(resp)
 	})
-	proxy := BuildProxy(&Config{Timeout: 1, Attempts: 2, Upstream: []string{upstream}})
+	working := startUpstream(t, answerHandler("110.242.68.3"))
+	proxy := BuildProxy(&Config{Timeout: 1, Attempts: 2, Upstream: []string{failing, working}})
 
 	resp := proxy.HandleDNS("udp", newUDPWriter(), newQuery("baidu.com."))
+	if resp == nil {
+		t.Fatal("expect the second upstream to answer, got nil")
+	}
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Errorf("unexpected response from backup upstream: %s", resp)
+	}
+	if resp.Truncated {
+		t.Error("expect the successful backup response to clear TC")
+	}
+}
+
+func TestHandleDNSReturnsBadCookie(t *testing.T) {
+	upstream := startUpstream(t, badCookieHandler())
+	proxy := BuildProxy(&Config{Timeout: 1, Attempts: 2, Upstream: []string{upstream}})
+
+	req := newQuery("baidu.com.")
+	req.SetEdns0(1232, false)
+	resp := proxy.HandleDNS("udp", newUDPWriter(), req)
 	if resp == nil {
 		t.Fatal("expect BADCOOKIE to be returned to the client, got nil")
 	}
 	if resp.Rcode != dns.RcodeBadCookie {
 		t.Errorf("response rcode = %d, want BADCOOKIE", resp.Rcode)
+	}
+	if resp.IsEdns0() == nil {
+		t.Error("expect the EDNS client to receive the upstream OPT")
+	}
+}
+
+func TestHandleDNSNonEDNSBadCookieFallsBack(t *testing.T) {
+	bad := startUpstream(t, badCookieHandler())
+	working := startUpstream(t, answerHandler("110.242.68.3"))
+	proxy := BuildProxy(&Config{Timeout: 1, Attempts: 2, Upstream: []string{bad, working}})
+
+	resp := proxy.HandleDNS("udp", newUDPWriter(), newQuery("baidu.com."))
+	if resp == nil {
+		t.Fatal("expect the second upstream to answer, got nil")
+	}
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Errorf("unexpected response from backup upstream: %s", resp)
+	}
+}
+
+func TestHandleDNSReadsLargeUpstreamResponseBeforeTruncation(t *testing.T) {
+	upstreamSize := make(chan uint16, 1)
+	upstream := startUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		size := uint16(0)
+		if opt := r.IsEdns0(); opt != nil {
+			size = opt.UDPSize()
+		}
+		upstreamSize <- size
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		for i := 0; i < 100; i++ {
+			resp.Answer = append(resp.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.ParseIP("110.242.68.3"),
+			})
+		}
+		_ = w.WriteMsg(resp)
+	})
+	proxy := BuildProxy(&Config{Timeout: 1, Attempts: 1, Upstream: []string{upstream}})
+
+	req := newQuery("large.example.")
+	req.SetEdns0(512, false)
+	resp := proxy.HandleDNS("udp", newUDPWriter(), req)
+	if got := <-upstreamSize; got != dns.MaxMsgSize {
+		t.Errorf("upstream read size = %d, want %d", got, dns.MaxMsgSize)
+	}
+	if resp == nil {
+		t.Fatal("expect the large upstream response, got nil")
+	}
+	if len(resp.Answer) != 100 {
+		t.Fatalf("answer records = %d, want 100 before downstream truncation", len(resp.Answer))
+	}
+
+	writer := newUDPWriter()
+	common.WriteDnsUpstreamResponse("udp", writer, req, resp)
+	if writer.msg == nil {
+		t.Fatal("expect a downstream response, got nil")
+	}
+	if !writer.msg.Truncated {
+		t.Error("expect TC when the large response is truncated to the client's EDNS size")
+	}
+	packed, err := writer.msg.Pack()
+	if err != nil {
+		t.Fatalf("fail to pack downstream response: %v", err)
+	}
+	if len(packed) > 512 {
+		t.Errorf("downstream response size = %d, want at most 512 bytes", len(packed))
 	}
 }
 

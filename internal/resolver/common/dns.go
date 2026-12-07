@@ -87,11 +87,6 @@ func normalizeUpstreamEDNS(request, response *dns.Msg) {
 	}
 	response.Extra = kept
 	if request.IsEdns0() == nil {
-		// 客户端没有启用 EDNS 时不应收到 OPT，但扩展返回码只能编码在 OPT 中，
-		// 去掉会导致报文无法打包，这种情况保留上游 OPT
-		if response.Rcode > 0xF && upstreamEDNS != nil {
-			response.Extra = append(response.Extra, upstreamEDNS)
-		}
 		return
 	}
 	if upstreamEDNS == nil {
