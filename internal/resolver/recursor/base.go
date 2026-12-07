@@ -1,7 +1,7 @@
 package recursor
 
 import (
-	"fmt"
+	"net"
 
 	"github.com/miekg/dns"
 
@@ -16,7 +16,6 @@ const (
 
 // Config 递归代理配置
 type Config struct {
-	Ndots    int      // 触发搜索域的最小点数
 	Search   []string // 搜索域列表（如 ["cluster.local", "svc.cluster.local"]）
 	Timeout  int      // 单次查询超时（秒）
 	Attempts int      // 最大重试次数
@@ -54,10 +53,6 @@ func (r *Config) String() string {
 }
 
 func (r *Config) fillByResolvConfig(dnsConfig *dns.ClientConfig) {
-	r.Ndots = 1
-	if dnsConfig.Ndots > 0 {
-		r.Ndots = dnsConfig.Ndots
-	}
 	r.Search = dnsConfig.Search
 	r.Attempts = getBigger(dnsConfig.Attempts, len(r.Upstream))
 }
@@ -65,7 +60,8 @@ func (r *Config) fillByResolvConfig(dnsConfig *dns.ClientConfig) {
 func (r *Config) mergeUpstream(bindLocalhost bool, nameServerMap map[string]bool, nameServers []string) {
 	for _, nameServer := range nameServers {
 		if _, ok := nameServerMap[nameServer]; !ok && !needSkip(bindLocalhost, nameServer) {
-			r.Upstream = append(r.Upstream, fmt.Sprintf("%s:53", nameServer))
+			// 裸 IPv6 地址需要用方括号括起来，直接拼接端口会得到非法地址
+			r.Upstream = append(r.Upstream, net.JoinHostPort(nameServer, "53"))
 			nameServerMap[nameServer] = true
 		}
 	}

@@ -109,3 +109,25 @@ func Test_encodeIPAsFqdn(t *testing.T) {
 		})
 	}
 }
+
+func Test_matchIPQtype(t *testing.T) {
+	tests := []struct {
+		name  string
+		ip    net.IP
+		qtype uint16
+		want  bool
+	}{
+		{name: "ipv4 for A", ip: net.ParseIP("10.0.0.1"), qtype: dns.TypeA, want: true},
+		{name: "ipv6 for A", ip: net.ParseIP("2001:db8::1"), qtype: dns.TypeA, want: false},
+		{name: "ipv4 for AAAA", ip: net.ParseIP("10.0.0.1"), qtype: dns.TypeAAAA, want: false},
+		{name: "ipv6 for AAAA", ip: net.ParseIP("2001:db8::1"), qtype: dns.TypeAAAA, want: true},
+		{name: "ipv4-mapped for A", ip: net.ParseIP("::ffff:10.0.0.1"), qtype: dns.TypeA, want: true},
+		{name: "ipv6 for SRV", ip: net.ParseIP("2001:db8::1"), qtype: dns.TypeSRV, want: true},
+		{name: "nil for A", ip: nil, qtype: dns.TypeA, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, matchIPQtype(tt.ip, tt.qtype))
+		})
+	}
+}

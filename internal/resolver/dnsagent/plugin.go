@@ -121,6 +121,11 @@ func (r *resolverDiscovery) ServeDNS(ctx context.Context, question dns.Question,
 				log.Error("[dnsagent] decode ip str fail", zap.String("domain", qname), zap.Error(err))
 				return nil
 			}
+			if !matchIPQtype(net.IP(ret), question.Qtype) {
+				log.Infof("[dnsagent] ip %s does not match query type %d, domain: %s",
+					net.IP(ret).String(), question.Qtype, qname)
+				return nil
+			}
 			rr := r.markRecord(question, net.IP(ret), nil)
 			msg.Answer = append(msg.Answer, rr)
 			log.Infof("[dnsagent] serve dns for %s, protocol: %s, ip: %s", qname, protocol, net.IP(ret).String())
@@ -129,7 +134,12 @@ func (r *resolverDiscovery) ServeDNS(ctx context.Context, question dns.Question,
 	}
 
 	instances, err := r.lookupFromPolaris(qname, r.namespace)
-	if err != nil || len(instances) == 0 {
+	if err != nil {
+		return nil
+	}
+	// A 查询只返回 IPv4 实例，AAAA 查询只返回 IPv6 实例，避免把地址编码进错误的记录类型
+	instances = filterInstancesByQtype(instances, question.Qtype)
+	if len(instances) == 0 {
 		return nil
 	}
 
@@ -143,6 +153,32 @@ func (r *resolverDiscovery) ServeDNS(ctx context.Context, question dns.Question,
 	msg.Rcode = dns.RcodeSuccess
 
 	return msg
+}
+
+// filterInstancesByQtype 按查询的地址族过滤实例
+func filterInstancesByQtype(instances []model.Instance, qtype uint16) []model.Instance {
+	matched := make([]model.Instance, 0, len(instances))
+	for _, ins := range instances {
+		if matchIPQtype(net.ParseIP(ins.GetHost()), qtype) {
+			matched = append(matched, ins)
+		}
+	}
+	return matched
+}
+
+// matchIPQtype 判断地址是否属于查询的地址族，SRV 等非地址查询保留全部地址
+func matchIPQtype(ip net.IP, qtype uint16) bool {
+	if ip == nil {
+		return false
+	}
+	switch qtype {
+	case dns.TypeA:
+		return ip.To4() != nil
+	case dns.TypeAAAA:
+		return ip.To4() == nil
+	default:
+		return true
+	}
 }
 
 func (r *resolverDiscovery) lookupFromPolaris(qname string, currentNs string) ([]model.Instance, error) {

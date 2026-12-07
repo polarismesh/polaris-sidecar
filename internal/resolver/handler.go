@@ -27,7 +27,8 @@ type dnsHandler struct {
 	recurseProxy *recursor.Proxy
 }
 
-// Preprocess removes the search suffix from the query name if it is present.
+// Preprocess 去掉查询名末尾的搜索域后缀，供北极星本地服务发现使用。
+// 后缀必须正好落在 DNS 标签边界上才剥离，避免把 api.notcluster.local. 错切成 api.not。
 func (d *dnsHandler) Preprocess(qname string) string {
 	if d.recurseProxy == nil || len(d.recurseProxy.GetSearch()) == 0 {
 		return qname
@@ -36,13 +37,20 @@ func (d *dnsHandler) Preprocess(qname string) string {
 		if !strings.HasSuffix(searchName, constants.DotSymbol) {
 			searchName += constants.DotSymbol
 		}
-		if strings.HasSuffix(qname, searchName) {
-			processed := qname[:len(qname)-len(searchName)]
-			if processed == "" {
-				return qname // 避免返回空字符串
-			}
-			return processed
+		// 搜索域本身是完整的标签序列，只有 qname 恰好等于搜索域，
+		// 或者以 "<前缀>.<搜索域>" 结尾时才算命中
+		if qname == searchName {
+			return qname // 整个名字就是搜索域，保留原名
 		}
+		suffix := constants.DotSymbol + searchName
+		if !strings.HasSuffix(qname, suffix) {
+			continue
+		}
+		processed := strings.TrimSuffix(qname, suffix)
+		if processed == "" {
+			return qname
+		}
+		return processed + constants.DotSymbol
 	}
 	return qname
 }
@@ -77,7 +85,7 @@ func (d *dnsHandler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 	// 降级到本地 nameserver
 	resp := d.recurseProxy.HandleDNS(d.protocol, w, req)
 	if nil != resp {
-		common.WriteDnsResponse(d.protocol, w, req, resp)
+		common.WriteDnsUpstreamResponse(d.protocol, w, req, resp)
 		return
 	}
 	common.WriteDnsCode(d.protocol, w, req, dns.RcodeServerFailure)
