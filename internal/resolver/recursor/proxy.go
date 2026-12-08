@@ -139,7 +139,9 @@ func exchangeWithLargeReadBuffer(client *dns.Client, req *dns.Msg, upstream stri
 	if err != nil {
 		return nil, 0, err
 	}
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+	}()
 
 	conn.TsigSecret = client.TsigSecret
 	conn.TsigProvider = client.TsigProvider
