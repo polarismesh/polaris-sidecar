@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math/rand"
 	"net"
 
 	"github.com/miekg/dns"
@@ -121,6 +122,11 @@ func (r *resolverDiscovery) ServeDNS(ctx context.Context, question dns.Question,
 				log.Error("[dnsagent] decode ip str fail", zap.String("domain", qname), zap.Error(err))
 				return nil
 			}
+			if !matchIPQtype(net.IP(ret), question.Qtype) {
+				log.Infof("[dnsagent] ip %s does not match query type %d, domain: %s",
+					net.IP(ret).String(), question.Qtype, qname)
+				return nil
+			}
 			rr := r.markRecord(question, net.IP(ret), nil)
 			msg.Answer = append(msg.Answer, rr)
 			log.Infof("[dnsagent] serve dns for %s, protocol: %s, ip: %s", qname, protocol, net.IP(ret).String())
@@ -129,9 +135,16 @@ func (r *resolverDiscovery) ServeDNS(ctx context.Context, question dns.Question,
 	}
 
 	instances, err := r.lookupFromPolaris(qname, r.namespace)
-	if err != nil || len(instances) == 0 {
+	if err != nil {
 		return nil
 	}
+	// SDK 的 GetInstances 已经完成路由和健康筛选，这里先按地址族缩小候选集，
+	// 再做一次负载均衡，避免 SDK 先选中错误地址族的唯一实例后被过滤掉。
+	instances = filterInstancesByQtype(instances, question.Qtype)
+	if len(instances) == 0 {
+		return nil
+	}
+	instances = []model.Instance{selectWeightedInstance(instances)}
 
 	//do reorder and unique
 	for i := range instances {
@@ -145,19 +158,45 @@ func (r *resolverDiscovery) ServeDNS(ctx context.Context, question dns.Question,
 	return msg
 }
 
+// filterInstancesByQtype 按查询的地址族过滤实例
+func filterInstancesByQtype(instances []model.Instance, qtype uint16) []model.Instance {
+	matched := make([]model.Instance, 0, len(instances))
+	for _, ins := range instances {
+		if matchIPQtype(net.ParseIP(ins.GetHost()), qtype) {
+			matched = append(matched, ins)
+		}
+	}
+	return matched
+}
+
+// matchIPQtype 判断地址是否属于查询的地址族，SRV 等非地址查询保留全部地址
+func matchIPQtype(ip net.IP, qtype uint16) bool {
+	if ip == nil {
+		return false
+	}
+	switch qtype {
+	case dns.TypeA:
+		return ip.To4() != nil
+	case dns.TypeAAAA:
+		return ip.To4() == nil
+	default:
+		return true
+	}
+}
+
 func (r *resolverDiscovery) lookupFromPolaris(qname string, currentNs string) ([]model.Instance, error) {
 	svcKey := utils.ParseQname(qname, r.suffix, currentNs)
 	if nil == svcKey {
 		log.Errorf("[dnsagent] fail to parse qname %s, namespace: %s, suffix:%s", qname, currentNs, r.suffix)
 		return nil, nil
 	}
-	request := &polaris.GetOneInstanceRequest{}
+	request := &polaris.GetInstancesRequest{}
 	request.Namespace = svcKey.Namespace
 	request.Service = svcKey.Service
 	if len(r.config.RouteLabelsMap) > 0 {
 		request.SourceService = &model.ServiceInfo{Metadata: r.config.RouteLabelsMap}
 	}
-	resp, err := r.consumer.GetOneInstance(request)
+	resp, err := r.consumer.GetInstances(request)
 	if nil != err {
 		log.Errorf("[dnsagent] fail to lookup service %s, err: %v, req:%s", *svcKey, err, utils.JsonString(request))
 		return nil, err
@@ -165,6 +204,32 @@ func (r *resolverDiscovery) lookupFromPolaris(qname string, currentNs string) ([
 	log.Infof("[dnsagent] lookup service %s success, resp: %v, req:%s", *svcKey, utils.JsonString(resp.GetInstances()),
 		utils.JsonString(request))
 	return resp.GetInstances(), nil
+}
+
+// selectWeightedInstance 在完成地址族过滤的候选实例中按权重选择一个实例。
+func selectWeightedInstance(instances []model.Instance) model.Instance {
+	totalWeight := 0
+	for _, ins := range instances {
+		if weight := ins.GetWeight(); weight > 0 {
+			totalWeight += weight
+		}
+	}
+	if totalWeight == 0 {
+		return instances[0]
+	}
+
+	offset := rand.Intn(totalWeight)
+	for _, ins := range instances {
+		weight := ins.GetWeight()
+		if weight <= 0 {
+			continue
+		}
+		offset -= weight
+		if offset < 0 {
+			return ins
+		}
+	}
+	return instances[len(instances)-1]
 }
 
 func encodeIPAsFqdn(ip net.IP, svcKey model.ServiceKey) string {

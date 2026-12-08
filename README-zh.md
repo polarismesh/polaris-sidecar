@@ -4,26 +4,32 @@
 
 ## 介绍
 
-polaris-sidecar 作为 polaris 的本地边车代理，提供两个可选功能模式：
+`polaris-sidecar` 作为 Polaris 的本地边车代理，提供两个可选功能模式：
 
-- 本地 DNS：使用 DNS 解析的方式访问北极星上的服务
-- 服务网格：通过劫持流量的方式实现服务发现和治理，开发侵入性低
+- Local DNS：通过 DNS 查询 Polaris 上的服务实例
+- Mesh：为 Envoy 等数据面提供 DNS、mTLS、指标和限流配套能力
 
-用户可以选择其中一种模式进行接入polaris-sidecar，本文档介绍如何在虚拟机或者容器环境中安装和使用 polaris-sidecar。
+用户可以选择其中一种模式接入 `polaris-sidecar`。详细安装、配置、验证和排障说明请参考[用户指南](./docs/README.md)，开发和构建说明请参考[开发指南](./docs/development.md)。
 
-## 本地DNS模式
+> **实验性 Beta 功能警告**
+>
+> **Mesh 是实验性阶段的 Beta 功能，功能尚不完整，请勿用于生产环境。**
+>
+> Mesh 相关配置项、默认值、协议和兼容性可能变化。仓库中的 Mesh 示例仅用于开发和测试。
+
+## Local DNS 模式
 
 ### 架构图
 
-![架构图](./docs/image/polaris_architecture.png)
+![DNS 接入架构图](./docs/image/dns-agent-architecture.png)
 
 ### 提供功能
 
-- 基于DNS的服务发现能力：直接通过域名```<service>.<namespace>```进行拉取服务实例地址列表。
-- 故障节点剔除能力：自动剔除不健康和隔离实例，保障业务可靠性。
-- 标签路由能力：通过配置标签，通过标签筛选并返回满足标签规则的服务实例地址列表。
+- 基于 DNS 的服务发现能力：直接通过域名 `<service>.<namespace>` 获取服务实例地址。
+- 健康实例筛选：自动过滤不健康和隔离实例。
+- 标签路由能力：通过配置标签，结合 Polaris 路由规则筛选服务实例。
 
-### 当前支持的DNS请求类型
+### 当前支持的 DNS 请求类型
 
 - A/AAAA
 - SRV
@@ -46,8 +52,8 @@ unzip polaris-sidecar-release_$version.$os.$arch.zip
 
 4. 修改polaris-sidecar.yaml，写入北极星服务端的地址，端口号使用8091（GRPC端口）。
 
-```
-polaris
+```yaml
+polaris:
   addresses:
     - 127.0.0.1:8091
 ```
@@ -68,69 +74,44 @@ nameserver 127.0.0.1
 nameserver x.x.x.x
 ```
 
-7. 验证安装，使用格式为```<service>.<namespace>```的域名进行访问，可以获得服务的IP地址。
+7. 验证安装，使用格式为 `<service>.<namespace>` 的域名进行访问：
 
-```
-# dig polaris.checker.polaris
-
-; <<>> DiG 9.9.4-RedHat-9.9.4-29.el7_2.2 <<>> polaris.checker.polaris
-;; global options: +cmd
-;; Got answer:
-;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 10696
-;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
-;; WARNING: recursion requested but not available
-
-;; OPT PSEUDOSECTION:
-; EDNS: version: 0, flags:; udp: 4096
-;; QUESTION SECTION:
-;polaris.checker.polaris. IN        A
-
-;; ANSWER SECTION:
-polaris.checker.polaris. 10 IN AAAA ::ffff:1.1.1.1
-
-;; Query time: 0 msec
-;; SERVER: 127.0.0.1#53(127.0.0.1)
-;; WHEN: Wed Jan 26 00:21:34 CST 2022
-;; MSG SIZE  rcvd: 127
+```shell
+dig @127.0.0.1 A polaris.checker.polaris +short
+# 10.0.0.12
 ```
 
-备注：如果需要使用域名的方式进行服务发现，则必须保证命名空间和服务名在北极星上都是以全小写字母进行注册，否则会寻址失败。
+备注：如果需要通过域名进行服务发现，请确保 Namespace 和 Service 名以全小写形式注册，否则可能导致寻址失败。
 
 #### 容器环境下安装
 
-polaris-sidecar镜像是归档到dockerhub中，需要确保部署的环境网络可以访问dockerhub公有镜像仓库。
+`polaris-sidecar` 镜像已发布到 Docker Hub，需要确保部署环境可以访问 Docker Hub。
 
-1. 参考 [polaris-controller 文档](https://github.com/polarismesh/polaris-controller/blob/main/README.md) 
-2. 验证安装，通过执行一个小型的job来进行dns解析的验证：
+1. 参考 [polaris-controller 用户指南](https://github.com/polarismesh/polaris-controller/blob/main/docs/README.md)。
+2. 在已注入 DNS Sidecar 的 Namespace 中运行 DNS 解析验证 Job：
 
 ```shell
-$ kubectl apply --filename deploy/job/job.yaml
+$ kubectl apply -n demo --filename deploy/k8s/job-test.yaml
 ```
-3. 部署job之后的POD详细如下
-   ![deploy_job](./docs/image/deploy_job.png)
-4. job运行完后，可以通过查询POD日志确认运行情况。默认情况下，会输出成功的服务DNS查询结果，如果出现错误，则DNS配置可能出现问题。
+3. 部署后确认 Job Pod 中已注入 `polaris-sidecar` 容器：
 
+```shell
+kubectl get pod -n demo -l job-name=dns \
+  -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.name}{"\n"}{end}{end}'
 ```
-# dig polaris.checker.polaris
 
-; <<>> DiG 9.9.4-RedHat-9.9.4-29.el7_2.2 <<>> polaris.checker.polaris
-;; global options: +cmd
-;; Got answer:
-;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 10696
-;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
-;; WARNING: recursion requested but not available
+4. Job 运行结束后查看日志。默认查询 `polaris.checker.polaris`；实际验证时应改为目标 Service 的 `<service>.<namespace>` 域名。
 
-;; OPT PSEUDOSECTION:
-; EDNS: version: 0, flags:; udp: 4096
-;; QUESTION SECTION:
-;polaris.checker.polaris. IN        A
+```shell
+kubectl logs -n demo job/dns
+```
 
+如果出现错误，请检查 Pod 的 DNS 配置、Sidecar 注入状态和 Polaris 服务数据。
+
+日志中的应答示例：
+
+```text
 ;; ANSWER SECTION:
-polaris.checker.polaris. 10 IN AAAA ::ffff:1.1.1.1
-
-;; Query time: 0 msec
-;; SERVER: 127.0.0.1#53(127.0.0.1)
-;; WHEN: Wed Jan 26 00:21:34 CST 2022
-;; MSG SIZE  rcvd: 127
+polaris.checker.polaris. 10 IN A 10.0.0.12
 ```
 

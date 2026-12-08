@@ -20,6 +20,7 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"sync"
 	"time"
@@ -59,7 +60,7 @@ func NewServer(conf *common.ResolverConfig, recurseProxyConf *recursor.Config) (
 	}
 	recurseProxy := recursor.BuildProxy(recurseProxyConf)
 	udpServer := &dns.Server{
-		Addr: conf.BindIP + constants.ColonSymbol + strconv.FormatUint(uint64(conf.BindPort), 10),
+		Addr: net.JoinHostPort(conf.BindIP, strconv.FormatUint(uint64(conf.BindPort), 10)),
 		Net:  constants.UdpProtocol,
 		Handler: buildDnsHandler(
 			constants.UdpProtocol,
@@ -68,7 +69,7 @@ func NewServer(conf *common.ResolverConfig, recurseProxyConf *recursor.Config) (
 		),
 	}
 	tcpServer := &dns.Server{
-		Addr: conf.BindIP + constants.ColonSymbol + strconv.FormatUint(uint64(conf.BindPort), 10),
+		Addr: net.JoinHostPort(conf.BindIP, strconv.FormatUint(uint64(conf.BindPort), 10)),
 		Net:  constants.TcpProtocol,
 		Handler: buildDnsHandler(
 			constants.TcpProtocol,

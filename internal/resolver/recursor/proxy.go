@@ -11,7 +11,6 @@ import (
 
 	"github.com/polarismesh/polaris-sidecar/pkg/constants"
 	"github.com/polarismesh/polaris-sidecar/pkg/log"
-	"github.com/polarismesh/polaris-sidecar/pkg/utils"
 )
 
 type Proxy struct {
@@ -41,18 +40,35 @@ func (p *Proxy) GetSearch() []string {
 	return p.config.Search
 }
 
-func (r *RotatingUpstream) Next() string {
+// Next 返回本次请求要依次尝试的上游列表。起始下标每调用一次轮转一位，
+// 让不同请求从不同上游开始，单次请求内部则按固定顺序覆盖所有备用上游。
+func (r *RotatingUpstream) Next() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	server := r.servers[r.index]
+	if len(r.servers) == 0 {
+		return nil
+	}
+	servers := make([]string, 0, len(r.servers))
+	for i := range r.servers {
+		servers = append(servers, r.servers[(r.index+i)%len(r.servers)])
+	}
 	r.index = (r.index + 1) % len(r.servers)
-	return server
+	return servers
 }
 
-// HandleDNS 降级到本地代理处理DNS请求
+// HandleDNS 按客户端发来的原始 Question 递归转发 DNS 请求
 func (p *Proxy) HandleDNS(protocol string, w dns.ResponseWriter, r *dns.Msg) *dns.Msg {
 	if p == nil {
 		log.Infof("[recursor] recursor is not configured, return nil")
+		return nil
+	}
+	if len(r.Question) == 0 {
+		log.Warnf("[recursor] ignore dns request without question")
+		return nil
+	}
+	servers := p.rotate.Next()
+	if len(servers) == 0 {
+		log.Warnf("[recursor] no upstream nameserver configured, question: %s", r.Question[0].String())
 		return nil
 	}
 	startTime := time.Now()
@@ -63,52 +79,121 @@ func (p *Proxy) HandleDNS(protocol string, w dns.ResponseWriter, r *dns.Msg) *dn
 	if _, isTCP := clientAddr.(*net.TCPAddr); isTCP {
 		network = constants.TcpProtocol
 	}
-	// 根据 ndots 和 search 配置生成带解析域名列表
-	domains := p.expandQuery(q.Name)
-	log.Infof("[recursor] expand query for %s, get domains: %v", q.Name, domains)
-	// 创建DNS客户端
-	client := &dns.Client{Net: network, Timeout: time.Duration(p.config.Timeout) * time.Second}
-	// 开始解析
-	for _, domain := range domains {
-		req := r.Copy()
-		req.Question[0].Name = domain
-		// 尝试请求配置的DNS服务器
-		for i := 0; i < p.config.Attempts; i++ {
-			upstream := p.rotate.Next()
-			resp, rtt, err := client.Exchange(req, upstream)
-			resInfo := fmt.Sprintf("upstream: %s, rtt: %s, err:%v, question: %s, code:%s，protocol: %s,"+
-				"client_addr: %s, network:%s, latency: %s", upstream, rtt, err, req.Question[0].String(),
-				getDnsMsgCode(r), protocol, clientAddr.String(), network, time.Since(startTime).String())
-			switch {
-			case resp != nil && !(resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError):
-				// 如果返回的响应码不是NOERROR（0查询成功）或者NXDOMAIN（3域名不存在），则仅记录日志，尝试下一个DNS服务器
-				log.Warnf("[recursor] need retry for dns rcode not pass, info:%s", resInfo)
-			case err == nil || (resp != nil && resp.Truncated):
-				// 如果没有错误，或者有错误但是响应被截断，都返回响应，并退出循环
-				// 客户端如果感知到响应被截断，会自动切换成 TCP 协议重试
-				log.Infof("[recursor] return for query succeeded, info:%s, ", resInfo)
-				return resp
-			default:
-				log.Warnf("[recursor] need retry for query failed, info:%s", resInfo)
-			}
-			log.Errorf("nameserver %s query %s failed (try %d times), err:%v, config:%s", upstream, domain, i+1, err,
-				p.config.String())
-		}
+	// 客户端的 resolver 已经按自己的 ndots 和 search 展开过域名，这里必须原样转发 Question。
+	// 再次拼接搜索域会把 baidu.com. 这类绝对域名改写成集群内不存在的域名。
+	req := r.Copy()
+	client := &dns.Client{
+		Net:     network,
+		Timeout: time.Duration(p.config.Timeout) * time.Second,
+		// 仅作为独立接收缓冲，发给上游的 OPT 仍保留客户端声明的大小
+		UDPSize: dns.MaxMsgSize,
 	}
+	// 至少把每个上游都尝试一次，保证首个上游不可用时备用上游能接上
+	attempts := p.config.Attempts
+	if attempts < len(servers) {
+		attempts = len(servers)
+	}
+	for i := 0; i < attempts; i++ {
+		upstream := servers[i%len(servers)]
+		resp, rtt, err := exchangeWithLargeReadBuffer(client, req, upstream)
+		resInfo := fmt.Sprintf("upstream: %s, rtt: %s, err:%v, question: %s, code:%s，protocol: %s,"+
+			"client_addr: %s, network:%s, latency: %s", upstream, rtt, err, q.String(),
+			getDnsMsgCode(resp), protocol, clientAddr.String(), network, time.Since(startTime).String())
+		if err != nil {
+			log.Warnf("[recursor] query upstream failed, info:%s", resInfo)
+			continue
+		}
+		if !isValidUpstreamResp(resp, req) {
+			log.Warnf("[recursor] ignore upstream response mismatch with request, info:%s", resInfo)
+			continue
+		}
+		if isRetryableRcode(resp.Rcode) {
+			// SERVFAIL、REFUSED 等只说明这台服务器无法应答，继续尝试下一个上游
+			log.Warnf("[recursor] need retry for dns rcode not pass, info:%s", resInfo)
+			continue
+		}
+		if r.IsEdns0() == nil && resp.Rcode > 0xF {
+			// 扩展 RCODE 只能编码在 OPT 中，非 EDNS 客户端无法接收这种应答。
+			// 把当前上游视为不可用，继续尝试备用上游，全部失败后由上层返回 SERVFAIL。
+			log.Warnf("[recursor] drop extended rcode for non-edns client, info:%s", resInfo)
+			continue
+		}
+		if resp.Truncated {
+			// 保留 TC，客户端会按需用 TCP 重试
+			log.Infof("[recursor] return truncated response, info:%s", resInfo)
+			return resp
+		}
+		// NOERROR、NXDOMAIN 以及 BADCOOKIE 等扩展返回码都是上游给出的最终结论，原样返回
+		log.Infof("[recursor] return upstream response, info:%s", resInfo)
+		return resp
+	}
+	log.Warnf("[recursor] all upstream attempts failed, question: %s, attempts: %d", q.String(), attempts)
 	return nil
 }
 
-func (p *Proxy) expandQuery(name string) []string {
-	ndots := p.config.Ndots
-	search := p.config.Search
-	if strings.Count(name, constants.DotSymbol) < ndots {
-		expanded := make([]string, 0, len(search))
-		for _, suffix := range search {
-			expanded = append(expanded, utils.AddQuota(name+suffix))
-		}
-		return expanded
+// exchangeWithLargeReadBuffer 保留请求中的客户端 EDNS 大小，仅把本地 UDP 读缓冲扩大。
+// dns.Client.Exchange 会用请求 OPT 覆盖连接的 UDPSize，导致大应答在读取阶段失败，
+// 因此这里单独控制连接的读取缓冲。
+func exchangeWithLargeReadBuffer(client *dns.Client, req *dns.Msg, upstream string) (*dns.Msg, time.Duration, error) {
+	conn, err := client.Dial(upstream)
+	if err != nil {
+		return nil, 0, err
 	}
-	return []string{name}
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	conn.TsigSecret = client.TsigSecret
+	conn.TsigProvider = client.TsigProvider
+	timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return nil, 0, err
+	}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, 0, err
+	}
+
+	start := time.Now()
+	if err := conn.WriteMsg(req); err != nil {
+		return nil, 0, err
+	}
+	if client.Net == "" || client.Net == constants.UdpProtocol {
+		conn.UDPSize = dns.MaxMsgSize
+	}
+	for {
+		resp, err := conn.ReadMsg()
+		if err != nil {
+			return nil, time.Since(start), err
+		}
+		if resp.Id == req.Id {
+			return resp, time.Since(start), nil
+		}
+	}
+}
+
+// isValidUpstreamResp 校验上游应答与本次请求匹配，避免把串线的应答交给客户端
+func isValidUpstreamResp(resp, req *dns.Msg) bool {
+	if resp == nil || !resp.Response || resp.Opcode != req.Opcode {
+		return false
+	}
+	if len(resp.Question) != 1 || len(req.Question) != 1 {
+		return false
+	}
+	got, want := resp.Question[0], req.Question[0]
+	return got.Qtype == want.Qtype && got.Qclass == want.Qclass && strings.EqualFold(got.Name, want.Name)
+}
+
+// isRetryableRcode 判断返回码是否表示当前上游无法完成解析，换一台上游可能成功
+func isRetryableRcode(rcode int) bool {
+	switch rcode {
+	case dns.RcodeFormatError, dns.RcodeServerFailure, dns.RcodeNotImplemented, dns.RcodeRefused:
+		return true
+	}
+	return false
 }
 
 func getDnsMsgCode(r *dns.Msg) string {
