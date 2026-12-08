@@ -23,4 +23,4 @@ polaris-sidecar-local_*
 log/
 polaris/
 polaris-sidecar-install/
-/.agent/
+/.agents/

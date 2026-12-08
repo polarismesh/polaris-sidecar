@@ -1,0 +1,112 @@
+digraph dns_agent_architecture {
+  graph [
+    rankdir=TB,
+    bgcolor="white",
+    pad="0.35",
+    nodesep="0.35",
+    ranksep="0.85",
+    fontname="PingFang SC",
+    fontsize=18,
+    dpi=160
+  ];
+  node [
+    shape=box,
+    style="rounded,filled",
+    fontname="PingFang SC",
+    fontsize=13,
+    color="#4B5563",
+    fillcolor="#FFFFFF",
+    margin="0.16,0.10"
+  ];
+  edge [
+    fontname="PingFang SC",
+    fontsize=11,
+    color="#4B5563",
+    arrowsize=0.7
+  ];
+
+  subgraph cluster_k8s {
+    label="Kubernetes";
+    fontsize=17;
+    color="#7A9CC6";
+    style="rounded,filled";
+    fillcolor="#EFF6FF";
+
+    controller [
+      label="polaris-controller\nMutating Webhook",
+      fillcolor="#FDE68A"
+    ];
+
+    subgraph cluster_pod {
+      label="业务 Pod";
+      fontsize=15;
+      color="#7A9CC6";
+      style="rounded,filled";
+      fillcolor="#FFFFFF";
+
+      app [
+        label="业务容器\nDNS 查询 :53",
+        fillcolor="#FCE7F3"
+      ];
+      redirect [
+        label="iptables REDIRECT\n:53 -> :15053 (TCP/UDP)",
+        fillcolor="#F3F4F6"
+      ];
+      sidecar_k8s [
+        label="polaris-sidecar\ndnsagent :15053",
+        fillcolor="#DCFCE7"
+      ];
+    }
+
+    controller -> app [style=dashed, label="注入 Sidecar / initContainer"];
+    app -> redirect [label="A / AAAA / SRV"];
+    redirect -> sidecar_k8s;
+  }
+
+  subgraph cluster_vm {
+    label="虚拟机";
+    fontsize=17;
+    color="#7A9CC6";
+    style="rounded,filled";
+    fillcolor="#F0FDF4";
+
+    app_vm [
+      label="业务进程",
+      fillcolor="#FCE7F3"
+    ];
+    resolv [
+      label="/etc/resolv.conf\nnameserver 127.0.0.1",
+      fillcolor="#FEF3C7"
+    ];
+    sidecar_vm [
+      label="polaris-sidecar\ndnsagent :53",
+      fillcolor="#DCFCE7"
+    ];
+
+    app_vm -> resolv [label="DNS 查询"];
+    resolv -> sidecar_vm;
+  }
+
+  polaris [
+    label="Polaris Server\ngRPC :8091",
+    shape=box3d,
+    fillcolor="#DBEAFE",
+    width=2.0
+  ];
+  upstream [
+    label="本地上游 DNS",
+    shape=cylinder,
+    fillcolor="#F3F4F6"
+  ];
+  result [
+    label="返回一个健康实例\n按路由与权重选择",
+    shape=note,
+    fillcolor="#FEF9C3"
+  ];
+
+  sidecar_k8s -> polaris [label="服务发现"];
+  sidecar_vm -> polaris [label="服务发现"];
+  polaris -> result [label="实例列表"];
+  sidecar_k8s -> upstream [style=dashed, label="未命中且 recurse=true"];
+  sidecar_vm -> upstream [style=dashed, label="未命中且 recurse=true"];
+}
