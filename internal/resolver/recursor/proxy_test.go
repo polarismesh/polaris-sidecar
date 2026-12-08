@@ -112,6 +112,30 @@ func TestHandleDNSForwardsOriginalQuestion(t *testing.T) {
 	}
 }
 
+func TestHandleDNSOverTCP(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("fail to listen upstream: %v", err)
+	}
+	server := &dns.Server{Listener: listener, Net: "tcp", Handler: answerHandler("110.242.68.3")}
+	go func() {
+		_ = server.ActivateAndServe()
+	}()
+	t.Cleanup(func() {
+		_ = server.Shutdown()
+	})
+	proxy := BuildProxy(&Config{Timeout: 1, Attempts: 1, Upstream: []string{listener.Addr().String()}})
+	writer := &captureResponseWriter{addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.2"), Port: 12345}}
+
+	resp := proxy.HandleDNS("tcp", writer, newQuery("baidu.com."))
+	if resp == nil {
+		t.Fatal("expect a response, got nil")
+	}
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Errorf("unexpected response: %s", resp)
+	}
+}
+
 func TestHandleDNSReturnsNXDOMAIN(t *testing.T) {
 	upstream := startUpstream(t, func(w dns.ResponseWriter, r *dns.Msg) {
 		resp := new(dns.Msg)
@@ -299,8 +323,8 @@ func TestHandleDNSReadsLargeUpstreamResponseBeforeTruncation(t *testing.T) {
 	req := newQuery("large.example.")
 	req.SetEdns0(512, false)
 	resp := proxy.HandleDNS("udp", newUDPWriter(), req)
-	if got := <-upstreamSize; got != dns.MaxMsgSize {
-		t.Errorf("upstream read size = %d, want %d", got, dns.MaxMsgSize)
+	if got := <-upstreamSize; got != 512 {
+		t.Errorf("upstream request EDNS size = %d, want the client's 512", got)
 	}
 	if resp == nil {
 		t.Fatal("expect the large upstream response, got nil")

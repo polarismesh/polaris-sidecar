@@ -177,6 +177,113 @@ func TestWriteDnsUpstreamResponseTruncatesToRequestSize(t *testing.T) {
 	}
 }
 
+func TestWriteDnsUpstreamResponseDropsPaddingToFitClientSize(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("baidu.com.", dns.TypeA)
+	req.SetEdns0(512, false)
+
+	upstream := new(dns.Msg)
+	upstream.SetReply(req)
+	upstream.Rcode = dns.RcodeBadCookie
+	upstream.Answer = append(upstream.Answer, &dns.A{
+		Hdr: dns.RR_Header{Name: "baidu.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.ParseIP("110.242.68.3"),
+	})
+	edns := new(dns.OPT)
+	edns.Hdr.Name = "."
+	edns.Hdr.Rrtype = dns.TypeOPT
+	edns.SetUDPSize(1232)
+	edns.Option = append(edns.Option, &dns.EDNS0_PADDING{Padding: make([]byte, 600)})
+	upstream.Extra = append(upstream.Extra, edns)
+
+	writer := newUDPWriter()
+	WriteDnsUpstreamResponse("udp", writer, req, upstream)
+
+	msg := writer.msg
+	if msg.Rcode != dns.RcodeBadCookie {
+		t.Errorf("rcode = %s, want BADCOOKIE", dns.RcodeToString[msg.Rcode])
+	}
+	if !msg.Truncated {
+		t.Error("expect TC when the oversized padding is removed")
+	}
+	if len(msg.Answer) != 0 {
+		t.Errorf("answer records = %d, want 0 after truncation", len(msg.Answer))
+	}
+	if len(msg.Extra) != 1 {
+		t.Fatalf("extra records = %d, want exactly one OPT", len(msg.Extra))
+	}
+	opt, ok := msg.Extra[0].(*dns.OPT)
+	if !ok {
+		t.Fatalf("extra record = %T, want *dns.OPT", msg.Extra[0])
+	}
+	for _, option := range opt.Option {
+		if _, isPadding := option.(*dns.EDNS0_PADDING); isPadding {
+			t.Error("expect padding to be removed when it exceeds the client's buffer")
+		}
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("fail to pack response: %v", err)
+	}
+	if len(packed) > 512 {
+		t.Errorf("response size = %d, want at most 512 bytes", len(packed))
+	}
+}
+
+func TestWriteDnsUpstreamResponseFallsBackToMinimalOPT(t *testing.T) {
+	req := new(dns.Msg)
+	req.SetQuestion("baidu.com.", dns.TypeA)
+	req.SetEdns0(512, false)
+
+	upstream := new(dns.Msg)
+	upstream.SetReply(req)
+	upstream.Rcode = dns.RcodeBadCookie
+	upstream.Answer = append(upstream.Answer, &dns.A{
+		Hdr: dns.RR_Header{Name: "baidu.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.ParseIP("110.242.68.3"),
+	})
+	edns := new(dns.OPT)
+	edns.Hdr.Name = "."
+	edns.Hdr.Rrtype = dns.TypeOPT
+	edns.SetUDPSize(1232)
+	edns.Option = append(edns.Option, &dns.EDNS0_LOCAL{Code: dns.EDNS0LOCALSTART, Data: make([]byte, 600)})
+	upstream.Extra = append(upstream.Extra, edns)
+
+	writer := newUDPWriter()
+	WriteDnsUpstreamResponse("udp", writer, req, upstream)
+
+	msg := writer.msg
+	if msg.Rcode != dns.RcodeBadCookie {
+		t.Errorf("rcode = %s, want BADCOOKIE", dns.RcodeToString[msg.Rcode])
+	}
+	if !msg.Truncated {
+		t.Error("expect TC when the response falls back to a minimal OPT")
+	}
+	if len(msg.Answer) != 0 {
+		t.Errorf("answer records = %d, want 0 after truncation", len(msg.Answer))
+	}
+	if len(msg.Extra) != 1 {
+		t.Fatalf("extra records = %d, want exactly one OPT", len(msg.Extra))
+	}
+	opt, ok := msg.Extra[0].(*dns.OPT)
+	if !ok {
+		t.Fatalf("extra record = %T, want *dns.OPT", msg.Extra[0])
+	}
+	if len(opt.Option) != 0 {
+		t.Errorf("edns options = %d, want a minimal OPT", len(opt.Option))
+	}
+	if opt.UDPSize() != 512 {
+		t.Errorf("edns udp size = %d, want the client's 512", opt.UDPSize())
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("fail to pack response: %v", err)
+	}
+	if len(packed) > 512 {
+		t.Errorf("response size = %d, want at most 512 bytes", len(packed))
+	}
+}
+
 func TestWriteDnsResponseKeepsLocalRcode(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("not-exist.example.", dns.TypeA)

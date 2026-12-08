@@ -60,7 +60,7 @@ func WriteDnsUpstreamResponse(protocol string, w dns.ResponseWriter, r *dns.Msg,
 		msg.Question = []dns.Question{r.Question[0]}
 	}
 	normalizeUpstreamEDNS(r, msg)
-	msg.Truncate(size(protocol, r))
+	truncateResponse(protocol, r, msg)
 	log.Infof("[resolver] dns resolve succeed, code: %s, req:%s, resp:%s",
 		dns.RcodeToString[msg.Rcode], r.String(), msg.String())
 	err := w.WriteMsg(msg)
@@ -95,6 +95,52 @@ func normalizeUpstreamEDNS(request, response *dns.Msg) {
 		return
 	}
 	response.Extra = append(response.Extra, upstreamEDNS)
+}
+
+// truncateResponse 在客户端声明的 UDP 大小内截断应答。
+// Msg.Truncate 会完整保留 OPT，若上游 OPT 自身过大，需要先去掉 Padding 等非必要选项，
+// 仍超限时回退为只含最小 OPT 的 TC 响应。
+func truncateResponse(protocol string, request, response *dns.Msg) {
+	limit := size(protocol, request)
+	response.Truncate(limit)
+	if packed, err := response.Pack(); err == nil && len(packed) <= limit {
+		return
+	}
+
+	if opt := response.IsEdns0(); opt != nil {
+		opt.Option = removePaddingOptions(opt.Option)
+	}
+	response.Truncate(limit)
+	if packed, err := response.Pack(); err == nil && len(packed) <= limit {
+		return
+	}
+
+	requestEDNS := request.IsEdns0()
+	if requestEDNS == nil {
+		return
+	}
+	minimalEDNS := new(dns.OPT)
+	minimalEDNS.Hdr.Name = "."
+	minimalEDNS.Hdr.Rrtype = dns.TypeOPT
+	minimalEDNS.SetUDPSize(requestEDNS.UDPSize())
+	if requestEDNS.Do() {
+		minimalEDNS.SetDo()
+	}
+	response.Answer = nil
+	response.Ns = nil
+	response.Extra = []dns.RR{minimalEDNS}
+	response.Truncated = true
+	response.Truncate(limit)
+}
+
+func removePaddingOptions(options []dns.EDNS0) []dns.EDNS0 {
+	kept := options[:0]
+	for _, option := range options {
+		if _, ok := option.(*dns.EDNS0_PADDING); !ok {
+			kept = append(kept, option)
+		}
+	}
+	return kept
 }
 
 // Size returns if buffer size *advertised* in the requests OPT record.

@@ -82,15 +82,10 @@ func (p *Proxy) HandleDNS(protocol string, w dns.ResponseWriter, r *dns.Msg) *dn
 	// 客户端的 resolver 已经按自己的 ndots 和 search 展开过域名，这里必须原样转发 Question。
 	// 再次拼接搜索域会把 baidu.com. 这类绝对域名改写成集群内不存在的域名。
 	req := r.Copy()
-	if edns := req.IsEdns0(); edns != nil {
-		// 上游读取缓冲与下游回包上限分开，避免大应答在 Exchange 读取阶段就被客户端的
-		// EDNS 大小截断，无法进入回包层生成 TC。
-		edns.SetUDPSize(dns.MaxMsgSize)
-	}
 	client := &dns.Client{
 		Net:     network,
 		Timeout: time.Duration(p.config.Timeout) * time.Second,
-		// 无 EDNS 请求也使用最大 UDP 读缓冲，超长应答交给回包层按客户端大小截断并置 TC
+		// 仅作为独立接收缓冲，发给上游的 OPT 仍保留客户端声明的大小
 		UDPSize: dns.MaxMsgSize,
 	}
 	// 至少把每个上游都尝试一次，保证首个上游不可用时备用上游能接上
@@ -100,7 +95,7 @@ func (p *Proxy) HandleDNS(protocol string, w dns.ResponseWriter, r *dns.Msg) *dn
 	}
 	for i := 0; i < attempts; i++ {
 		upstream := servers[i%len(servers)]
-		resp, rtt, err := client.Exchange(req, upstream)
+		resp, rtt, err := exchangeWithLargeReadBuffer(client, req, upstream)
 		resInfo := fmt.Sprintf("upstream: %s, rtt: %s, err:%v, question: %s, code:%s，protocol: %s,"+
 			"client_addr: %s, network:%s, latency: %s", upstream, rtt, err, q.String(),
 			getDnsMsgCode(resp), protocol, clientAddr.String(), network, time.Since(startTime).String())
@@ -134,6 +129,48 @@ func (p *Proxy) HandleDNS(protocol string, w dns.ResponseWriter, r *dns.Msg) *dn
 	}
 	log.Warnf("[recursor] all upstream attempts failed, question: %s, attempts: %d", q.String(), attempts)
 	return nil
+}
+
+// exchangeWithLargeReadBuffer 保留请求中的客户端 EDNS 大小，仅把本地 UDP 读缓冲扩大。
+// dns.Client.Exchange 会用请求 OPT 覆盖连接的 UDPSize，导致大应答在读取阶段失败，
+// 因此这里单独控制连接的读取缓冲。
+func exchangeWithLargeReadBuffer(client *dns.Client, req *dns.Msg, upstream string) (*dns.Msg, time.Duration, error) {
+	conn, err := client.Dial(upstream)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.Close()
+
+	conn.TsigSecret = client.TsigSecret
+	conn.TsigProvider = client.TsigProvider
+	timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return nil, 0, err
+	}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, 0, err
+	}
+
+	start := time.Now()
+	if err := conn.WriteMsg(req); err != nil {
+		return nil, 0, err
+	}
+	if client.Net == "" || client.Net == constants.UdpProtocol {
+		conn.UDPSize = dns.MaxMsgSize
+	}
+	for {
+		resp, err := conn.ReadMsg()
+		if err != nil {
+			return nil, time.Since(start), err
+		}
+		if resp.Id == req.Id {
+			return resp, time.Since(start), nil
+		}
+	}
 }
 
 // isValidUpstreamResp 校验上游应答与本次请求匹配，避免把串线的应答交给客户端

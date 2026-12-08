@@ -19,7 +19,6 @@ package config
 
 import (
 	"fmt"
-	"net"
 	"strconv"
 	"strings"
 
@@ -141,7 +140,7 @@ func (s *SidecarConfig) InitDnsResolver() (*resolver.Server, error) {
 	var err error
 	var recurseProxyConf *recursor.Config
 	if s.Recurse.Enable {
-		recurseProxyConf, err = recursor.InitRecurseConfig(s.bindLocalhost(), s.Recurse.TimeoutSec,
+		recurseProxyConf, err = recursor.InitRecurseConfig(s.Bind, s.Port, s.Recurse.TimeoutSec,
 			s.Recurse.NameServers)
 		if err != nil {
 			log.Errorf("[bootstrap] fail to init recursor proxy config, err: %v", err)
@@ -372,9 +371,4 @@ func (s *SidecarConfig) isDebugEnabled() bool {
 
 func (s *SidecarConfig) isMeshRatelimitEnabled() bool {
 	return s.MeshEnabled && s.MeshConfig != nil && s.MeshConfig.RateLimit != nil && s.MeshConfig.RateLimit.Enable
-}
-
-func (s *SidecarConfig) bindLocalhost() bool {
-	bindIP := net.ParseIP(s.Bind)
-	return bindIP.IsLoopback() || bindIP.IsUnspecified()
 }

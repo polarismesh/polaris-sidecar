@@ -4,38 +4,48 @@ import "testing"
 
 func Test_needSkip(t *testing.T) {
 	tests := []struct {
-		name          string
-		bindLocalhost bool
-		nameServer    string
-		want          bool
+		name       string
+		bindIP     string
+		bindPort   int
+		nameServer string
+		want       bool
 	}{
-		{name: "IPv4 loopback", bindLocalhost: true, nameServer: "127.0.0.1", want: true},
-		{name: "IPv6 loopback", bindLocalhost: true, nameServer: "::1", want: true},
-		{name: "IPv4-mapped IPv6 loopback", bindLocalhost: true, nameServer: "::ffff:127.0.0.1", want: true},
-		{name: "public IPv4", bindLocalhost: true, nameServer: "192.168.0.10", want: false},
-		{name: "public IPv6", bindLocalhost: true, nameServer: "2001:db8::1", want: false},
-		{name: "hostname", bindLocalhost: true, nameServer: "dns.example", want: false},
-		{name: "loopback when binding non-local", bindLocalhost: false, nameServer: "127.0.0.1", want: false},
+		{name: "exact IPv4 listen address", bindIP: "127.0.0.1", bindPort: 53, nameServer: "127.0.0.1", want: true},
+		{name: "distinct IPv4 loopback resolver", bindIP: "127.0.0.1", bindPort: 53, nameServer: "127.0.0.53", want: false},
+		{name: "distinct IPv6 loopback resolver", bindIP: "127.0.0.1", bindPort: 53, nameServer: "::1", want: false},
+		{name: "IPv4 wildcard covers IPv4 loopback", bindIP: "0.0.0.0", bindPort: 53, nameServer: "127.0.0.53", want: true},
+		{name: "IPv4 wildcard does not cover IPv6 loopback", bindIP: "0.0.0.0", bindPort: 53, nameServer: "::1", want: false},
+		{name: "IPv6 wildcard covers IPv6 loopback", bindIP: "::", bindPort: 53, nameServer: "::1", want: true},
+		{name: "IPv6 wildcard covers IPv4 loopback", bindIP: "::", bindPort: 53, nameServer: "127.0.0.53", want: true},
+		{name: "IPv6 wildcard keeps public IPv6", bindIP: "::", bindPort: 53, nameServer: "2001:db8::1", want: false},
+		{name: "different listen port", bindIP: "127.0.0.1", bindPort: 5353, nameServer: "127.0.0.1", want: false},
+		{name: "non-loopback self address", bindIP: "10.0.0.1", bindPort: 53, nameServer: "10.0.0.1", want: true},
+		{name: "public IPv4", bindIP: "127.0.0.1", bindPort: 53, nameServer: "192.168.0.10", want: false},
+		{name: "public IPv6", bindIP: "127.0.0.1", bindPort: 53, nameServer: "2001:db8::1", want: false},
+		{name: "hostname", bindIP: "127.0.0.1", bindPort: 53, nameServer: "dns.example", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := needSkip(tt.bindLocalhost, tt.nameServer); got != tt.want {
-				t.Errorf("needSkip(%t, %q) = %t, want %t", tt.bindLocalhost, tt.nameServer, got, tt.want)
+			if got := needSkip(tt.bindIP, tt.bindPort, tt.nameServer); got != tt.want {
+				t.Errorf("needSkip(%q, %d, %q) = %t, want %t", tt.bindIP, tt.bindPort, tt.nameServer, got, tt.want)
 			}
 		})
 	}
 }
 
-func Test_mergeUpstreamSkipsLoopbackNameservers(t *testing.T) {
+func Test_mergeUpstreamKeepsDistinctLoopbackNameservers(t *testing.T) {
 	config := &Config{}
 	nameServerMap := make(map[string]bool)
 
-	config.mergeUpstream(true, nameServerMap, []string{"::1", "127.0.0.1", "2001:db8::1"})
+	config.mergeUpstream("127.0.0.1", 53, nameServerMap, []string{"127.0.0.1", "127.0.0.53", "::1", "2001:db8::1"})
 
-	if len(config.Upstream) != 1 {
-		t.Fatalf("upstreams = %v, want only the public IPv6 nameserver", config.Upstream)
+	want := []string{"127.0.0.53:53", "[::1]:53", "[2001:db8::1]:53"}
+	if len(config.Upstream) != len(want) {
+		t.Fatalf("upstreams = %v, want %v", config.Upstream, want)
 	}
-	if config.Upstream[0] != "[2001:db8::1]:53" {
-		t.Errorf("upstream = %q, want [2001:db8::1]:53", config.Upstream[0])
+	for i := range want {
+		if config.Upstream[i] != want[i] {
+			t.Errorf("upstream[%d] = %q, want %q", i, config.Upstream[i], want[i])
+		}
 	}
 }
